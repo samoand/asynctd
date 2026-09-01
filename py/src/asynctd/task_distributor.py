@@ -38,6 +38,32 @@ class SuccessPolicy(Enum):
     SUPER_LAX = 2  # most permissive, success even if everything failed
 
 
+# How much of one argument's repr a descriptor keeps.  Bounded because
+# a descriptor is a diagnostic, and an unbounded one embeds whatever the
+# worker was called with into an error message -- a whole config file,
+# in the case that prompted this.
+MAX_INPUT_REPR = 500
+
+
+def _brief(value):
+    """A bounded, always-renderable description of one argument.
+
+    Descriptors are DATA, not the objects themselves: they are dumped to
+    JSON, logged, and may cross a process boundary, and an arbitrary
+    argument survives none of those reliably.  Converting at capture
+    time is what makes every later consumer safe.
+    """
+    try:
+        text = repr(value)
+    except Exception:  # pylint: disable=W0718
+        # __repr__ is user code and may raise; a descriptor that cannot
+        # be built is worse than one that says so.
+        return f'<unreprable {type(value).__name__}>'
+    if len(text) > MAX_INPUT_REPR:
+        return f'{text[:MAX_INPUT_REPR]}... ({len(text)} chars)'
+    return text
+
+
 class MappedException(Exception):
     """Support exceptions reported by multiple workers."""
 
@@ -45,12 +71,32 @@ class MappedException(Exception):
         """
         Initialize.
 
+        BUILDING THIS MESSAGE MUST NOT RAISE.  An error path that can
+        itself fail hides every error that ever reaches it: the report
+        replaces the thing it was reporting, and the caller sees one
+        confusing exception from the reporting machinery instead of
+        their own.  This class did exactly that -- ``json.dumps`` with
+        no ``default`` met a worker argument it could not serialize, and
+        the resulting TypeError was all anyone ever saw.
+
         :param orig_ex_descriptors: list of error descriptors coming from all the
          workers that threw an exception
         """
+        # Kept STRUCTURED as well as rendered: without this the only way
+        # to inspect a failure is to parse JSON back out of str(exc).
+        self.descriptors = orig_ex_descriptors
         super().__init__(
-            json.dumps(orig_ex_descriptors, indent=4) +
+            self._render(orig_ex_descriptors) +
             f'\n{len(orig_ex_descriptors)} workers threw exception(s)')
+
+    @staticmethod
+    def _render(orig_ex_descriptors):
+        """The descriptors as text, whatever they contain."""
+        try:
+            return json.dumps(orig_ex_descriptors, indent=4, default=repr)
+        except (TypeError, ValueError) as exc:
+            return f'<descriptors not renderable: {exc!r}>'
+
 
 
 def _per_worker_args(
@@ -106,20 +152,33 @@ async def run_worker(
     async def run(func, *args, **kwargs):
         try:
             result = await func(*args, **kwargs)
-        except Exception:  # pylint: disable=W0718
+        except Exception as caught:  # pylint: disable=W0718
             ex_type, ex_value, t_back = sys.exc_info()
             ex_desc = {
                 'type': str(ex_type),
                 'value': str(ex_value),
                 'tb': traceback.format_tb(t_back),
                 'function': func.__name__,
-                'function_inputs': {'args': args, 'kwargs': kwargs},
+                # REPRS, not the objects: see _brief.  This field is what
+                # made the descriptor unserializable and unbounded.
+                'function_inputs': {
+                    'args': [_brief(arg) for arg in args],
+                    'kwargs': {
+                        key: _brief(value) for key, value in kwargs.items()
+                    },
+                },
                 'pid': os.getpid()
             }
+            # The exception ITSELF, carried beside its description so the
+            # raise below can chain to it.  Descriptors hold strings; a
+            # string cannot be a __cause__, and without one Python prints
+            # this module's traceback instead of the failing task's.
+            ex_obj = caught
             result = None
         else:
             ex_desc = None
-        return {'result': result, 'ex': ex_desc}
+            ex_obj = None
+        return {'result': result, 'ex': ex_desc, 'ex_obj': ex_obj}
 
         # Check if a semaphore is provided
     if semaphore:
@@ -194,6 +253,15 @@ def run_distributively(
             if success_policy == SuccessPolicy.EXPECT_ALL and (
                     not result_exceptions):
                 return result_data
+            # CHAINED, so the traceback shown is the failing task's
+            # rather than this distributor's.  Guarded because
+            # ``raise X from None`` SUPPRESSES context rather than
+            # leaving it alone, which is not the same statement.
+            first_cause = next(
+                (result['ex_obj'] for result in results
+                 if result.get('ex_obj') is not None), None)
+            if first_cause is not None:
+                raise MappedException(result_exceptions) from first_cause
             raise MappedException(result_exceptions)
 
         return wrapped
