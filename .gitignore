@@ -52,3 +52,4 @@ default.etcd
 py/pth.txt
 /bin/
 /artifacts/
+.DS_Store
